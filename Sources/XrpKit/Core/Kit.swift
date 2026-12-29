@@ -3,7 +3,7 @@ import Foundation
 import HsToolKit
 
 /// Public facade. Instantiate via `Kit.instance(address:network:rpcUrls:walletId:)`; the kit never
-/// sees a seed — a `Signer` is passed into each send.
+/// sees a seed or a private key — an `ISigner` is passed into each send.
 public class Kit {
     /// Network defaults since December 2024, used until the first `server_state` response.
     public static let defaultBaseReserveDrops: UInt64 = 1_000_000
@@ -253,7 +253,7 @@ public class Kit {
     /// Sends XRP. A payment to an unfunded address must be at least the base reserve, or the
     /// network rejects it with tecNO_DST_INSUF_XRP. Returns the pending transaction; its hash is
     /// final and the record is updated by later syncs.
-    public func sendXrp(to destination: String, amount: Decimal, destinationTag: UInt32? = nil, memo: String? = nil, signer: Signer) async throws -> Transaction {
+    public func sendXrp(to destination: String, amount: Decimal, destinationTag: UInt32? = nil, memo: String? = nil, signer: any ISigner) async throws -> Transaction {
         let (classic, tag) = try Self.resolveDestination(address: destination, tag: destinationTag, network: network)
         let drops = try Self.drops(xrp: amount)
         let transaction = try await transactionSender.sendPayment(signer: signer, destination: classic, amount: .xrp(drops: drops), destinationTag: tag, memo: memo)
@@ -263,7 +263,7 @@ public class Kit {
 
     /// Sends an issued token over the trust line. SendMax equals the amount so an issuer transfer
     /// fee surfaces as a failure rather than a silent shortfall.
-    public func sendToken(currency: String, issuer: String, to destination: String, amount: Decimal, destinationTag: UInt32? = nil, memo: String? = nil, signer: Signer) async throws -> Transaction {
+    public func sendToken(currency: String, issuer: String, to destination: String, amount: Decimal, destinationTag: UInt32? = nil, memo: String? = nil, signer: any ISigner) async throws -> Transaction {
         let (classic, tag) = try Self.resolveDestination(address: destination, tag: destinationTag, network: network)
         let issued = try Amount.issued(value: amount, currency: CurrencyCodec.normalize(currency), issuer: issuer)
         let transaction = try await transactionSender.sendPayment(signer: signer, destination: classic, amount: issued, destinationTag: tag, memo: memo, sendMax: issued)
@@ -272,7 +272,7 @@ public class Kit {
     }
 
     /// Creates or updates a trust line. Costs one owner reserve increment while the line exists.
-    public func setTrustLine(currency: String, issuer: String, limit: Decimal = Kit.defaultTrustLimit, memo: String? = nil, signer: Signer) async throws -> Transaction {
+    public func setTrustLine(currency: String, issuer: String, limit: Decimal = Kit.defaultTrustLimit, memo: String? = nil, signer: any ISigner) async throws -> Transaction {
         let transaction = try await transactionSender.setTrustLine(signer: signer, currency: currency, issuer: issuer, limit: limit, memo: memo)
         await syncAfterSend()
         return transaction

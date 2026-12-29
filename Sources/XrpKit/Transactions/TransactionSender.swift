@@ -28,20 +28,24 @@ actor TransactionSender {
         await Self.feeDrops(try rpcApiProvider.fee())
     }
 
-    func sendPayment(signer: Signer, destination: String, amount: Amount, destinationTag: UInt32?, memo: String?, sendMax: Amount? = nil) async throws -> Transaction {
+    func sendPayment(signer: any ISigner, destination: String, amount: Amount, destinationTag: UInt32?, memo: String?, sendMax: Amount? = nil) async throws -> Transaction {
         try await submit(signer: signer, memo: memo) { common in
             TransactionBuilder.payment(common: common, destination: destination, amount: amount, destinationTag: destinationTag, sendMax: sendMax)
         }
     }
 
-    func setTrustLine(signer: Signer, currency: String, issuer: String, limit: Decimal, memo: String?) async throws -> Transaction {
+    func setTrustLine(signer: any ISigner, currency: String, issuer: String, limit: Decimal, memo: String?) async throws -> Transaction {
         try await submit(signer: signer, memo: memo) { common in
             try TransactionBuilder.trustSet(common: common, currency: currency, issuer: issuer, limit: limit)
         }
     }
 
-    private func submit(signer: Signer, memo: String?, build: (TransactionBuilder.Common) throws -> [String: Any]) async throws -> Transaction {
-        guard signer.address == address else {
+    private func submit(signer: any ISigner, memo: String?, build: (TransactionBuilder.Common) throws -> [String: Any]) async throws -> Transaction {
+        // read once: the key that is checked against the address is the one that goes into the
+        // transaction and the one the signature is verified against
+        let publicKey = Data(signer.publicKey)
+
+        guard let signerAddress = try? Signer.address(publicKey: publicKey), signerAddress == address else {
             throw SendError.signerMismatch
         }
         if let memo, !memo.isEmpty, try TransactionBuilder.memosSize(text: memo) > TransactionBuilder.maxMemosBytes {
@@ -59,11 +63,15 @@ actor TransactionSender {
             sequence: info.sequence,
             feeDrops: Self.feeDrops(fee),
             lastLedgerSequence: try Self.expiryLedger(validated: serverState.validatedLedger),
-            signingPubKeyHex: signer.publicKey.xrpHex,
+            signingPubKeyHex: publicKey.xrpHex,
             memo: memo
         )
         var tx = try build(common)
-        let signed = try TransactionBuilder.sign(&tx, signer: signer)
+        // a signer that throws, a cancelled one included, leaves nothing behind: no record, no submission
+        let signed = try await TransactionBuilder.sign(&tx, signer: signer, publicKey: publicKey)
+        // cancellation is cooperative: a signer waiting on a device can still hand back a valid
+        // signature after the send was cancelled, and that one must not be stored or submitted
+        try Task.checkCancellation()
 
         // the record exists before the blob leaves the device: whatever happens to the response,
         // the hash is known locally and the sync resolves it (validated, or expired past LastLedgerSequence)
@@ -120,6 +128,25 @@ actor TransactionSender {
     /// Current open-ledger cost, never below the base fee and capped so a load spike cannot drain the account.
     static func feeDrops(_ fee: FeeInfo) -> UInt64 {
         min(max(fee.baseFeeDrops, fee.openLedgerFeeDrops), maxFeeDrops)
+    }
+}
+
+public extension Kit {
+    /// The signer returned something the kit cannot use. Nothing was stored or submitted.
+    enum SignError: Error, Equatable {
+        /// The signature is not the 64 bytes of a compact `r | s` signature.
+        case invalidSignatureLength
+        /// The signature has a high `s`, or was not made by the signer's public key over the digest the kit asked to sign.
+        case invalidSignature
+    }
+}
+
+extension Kit.SignError: LocalizedError {
+    public var errorDescription: String? {
+        switch self {
+        case .invalidSignatureLength: return "Signer returned a signature of the wrong length"
+        case .invalidSignature: return "Signer returned an invalid signature"
+        }
     }
 }
 

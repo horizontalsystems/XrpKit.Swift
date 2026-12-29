@@ -87,9 +87,14 @@ enum TransactionBuilder {
         try BinarySerializer.serialize(["Memos": [memo(text: text)]]).count
     }
 
-    static func sign(_ tx: inout [String: Any], signer: Signer) throws -> Signed {
+    /// Hashing and encoding stay here: the signer receives only the digest. What it returns is
+    /// checked against its public key and that digest before it becomes part of the transaction.
+    static func sign(_ tx: inout [String: Any], signer: any ISigner, publicKey: Data) async throws -> Signed {
         let signingHash = try BinarySerializer.signingHash(tx)
-        tx["TxnSignature"] = try signer.sign(digest: signingHash).xrpHex
+        let signature = try await Data(signer.sign(digest: signingHash))
+        try EcdsaSignature.validate(compact: signature, digest: signingHash, publicKey: publicKey)
+
+        tx["TxnSignature"] = EcdsaSignature.der(compact: signature).xrpHex
         let blob = try BinarySerializer.serialize(tx)
         let hash = BinarySerializer.transactionHash(signedBlob: blob).xrpHex
         return Signed(blob: blob, hash: hash)
