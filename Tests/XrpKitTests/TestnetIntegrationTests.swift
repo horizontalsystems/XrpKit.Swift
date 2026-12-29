@@ -16,7 +16,7 @@ final class TestnetIntegrationTests: XCTestCase {
 
     func testFundSyncAndSendOnTestnet() async throws {
         let seed = try XCTUnwrap(Mnemonic.seed(mnemonic: Mnemonic.generate()))
-        let signer = try Signer.instance(seed: seed)
+        let signer = try Signer(privateKey: Signer.privateKey(seed: seed))
         let address = signer.address
 
         // faucet: {"destination": "<address>", "xrpAmount": "..."} funds the address with test XRP

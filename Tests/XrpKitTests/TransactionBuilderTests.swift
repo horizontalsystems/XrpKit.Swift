@@ -45,16 +45,18 @@ final class TransactionBuilderTests: XCTestCase {
         XCTAssertGreaterThan(try TransactionBuilder.memosSize(text: String(repeating: "a", count: 1100)), TransactionBuilder.maxMemosBytes)
     }
 
-    func testSigningProducesDeterministicBlobAndHash() throws {
+    func testSigningProducesDeterministicBlobAndHash() async throws {
         var tx = TransactionBuilder.payment(common: common, destination: "rMxCKbEDwqr76QuheSUMdEGf4B9xJ8m5De", amount: .xrp(drops: 1_000_000), destinationTag: nil)
-        let signed = try TransactionBuilder.sign(&tx, signer: signer())
+        let signer = try signer()
+        let signed = try await TransactionBuilder.sign(&tx, signer: signer, publicKey: signer.publicKey)
 
         XCTAssertEqual(signed.hash.count, 64)
         XCTAssertNotNil(tx["TxnSignature"])
         XCTAssertTrue(signed.blobHex.contains("7446" + "30") || signed.blobHex.contains("7447" + "30") || signed.blobHex.contains("7448" + "30"), "DER signature is VL-encoded under TxnSignature")
 
         var again = TransactionBuilder.payment(common: common, destination: "rMxCKbEDwqr76QuheSUMdEGf4B9xJ8m5De", amount: .xrp(drops: 1_000_000), destinationTag: nil)
-        XCTAssertEqual(try TransactionBuilder.sign(&again, signer: signer()).hash, signed.hash)
+        let signedAgain = try await TransactionBuilder.sign(&again, signer: signer, publicKey: signer.publicKey)
+        XCTAssertEqual(signedAgain.hash, signed.hash)
 
         // the signing hash excludes the signature; the transaction hash covers the whole blob
         XCTAssertEqual(BinarySerializer.transactionHash(signedBlob: signed.blob).xrpHex, signed.hash)

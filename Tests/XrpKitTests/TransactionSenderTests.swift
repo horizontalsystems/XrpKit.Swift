@@ -1,6 +1,7 @@
 import Combine
 import GRDB
 import HdWalletKit
+import HsCryptoKit
 import XCTest
 @testable import XrpKit
 
@@ -221,7 +222,7 @@ final class TransactionSenderTests: XCTestCase {
     }
 
     func testGuardsBeforeAnythingIsSigned() async throws {
-        let otherSigner = try Signer.instance(seed: XCTUnwrap(HdWalletKitMnemonic.seed()))
+        let otherSigner = try Signer(privateKey: Signer.privateKey(seed: XCTUnwrap(HdWalletKitMnemonic.seed())))
         do {
             _ = try await sender.sendPayment(signer: otherSigner, destination: Fixtures.other, amount: .xrp(drops: 1), destinationTag: nil, memo: nil)
             XCTFail("expected signerMismatch")
@@ -247,10 +248,261 @@ final class TransactionSenderTests: XCTestCase {
         XCTAssertTrue(transport.calls(method: "submit").isEmpty)
         XCTAssertTrue(try transactionStorage.allTransactions().isEmpty)
     }
+
+    // MARK: - External signer
+
+    private let privateKey = "D78B9735C3F26501C7337B8A5727FD53A6EFDBC6AA55984F098488561F985E23".xrpHexData!
+
+    private func accept() {
+        transport.answer("submit", .ok(["engine_result": "tesSUCCESS", "engine_result_code": 0, "accepted": true, "applied": true]))
+    }
+
+    /// The blob as the kit built it before signers were injected: the DER signature straight from libsecp256k1.
+    private func legacyBlob() throws -> String {
+        let common = TransactionBuilder.Common(account: address, sequence: 5, feeDrops: 12, lastLedgerSequence: 1000 + TransactionSender.lastLedgerOffset, signingPubKeyHex: signer.publicKey.xrpHex, memo: "hi")
+        var tx = TransactionBuilder.payment(common: common, destination: Fixtures.other, amount: .xrp(drops: 1_000_000), destinationTag: 42)
+        tx["TxnSignature"] = try Crypto.sign(data: BinarySerializer.signingHash(tx), privateKey: privateKey).xrpHex
+        return try BinarySerializer.serialize(tx).xrpHex
+    }
+
+    private func send(signer: any ISigner) async throws -> Transaction {
+        try await sender.sendPayment(signer: signer, destination: Fixtures.other, amount: .xrp(drops: 1_000_000), destinationTag: 42, memo: "hi")
+    }
+
+    private func assertNothingLeftTheDevice(file: StaticString = #filePath, line: UInt = #line) throws {
+        XCTAssertTrue(transport.calls(method: "submit").isEmpty, file: file, line: line)
+        XCTAssertTrue(try transactionStorage.allTransactions().isEmpty, file: file, line: line)
+        XCTAssertTrue(published.isEmpty, file: file, line: line)
+    }
+
+    func testExternalSignerProducesTheSameBlobAsThePrivateKeyPath() async throws {
+        accept()
+        let key = privateKey
+        let external = StubSigner(publicKey: signer.publicKey) { digest in
+            try Crypto.sign(data: digest, privateKey: key, compact: true)
+        }
+
+        let fromSigner = try await send()
+        let fromExternal = try await send(signer: external)
+
+        let blobs = submitBlobs()
+        XCTAssertEqual(blobs.count, 2)
+        XCTAssertEqual(blobs[0], try legacyBlob(), "the built-in signer still produces the bytes it always did")
+        XCTAssertEqual(blobs[1], blobs[0])
+        XCTAssertEqual(fromExternal.hash, fromSigner.hash)
+    }
+
+    func testTrustLineGoesThroughTheExternalSigner() async throws {
+        accept()
+        let key = privateKey
+        let external = StubSigner(publicKey: signer.publicKey) { digest in
+            try Crypto.sign(data: digest, privateKey: key, compact: true)
+        }
+
+        let fromSigner = try await sender.setTrustLine(signer: signer, currency: "USD", issuer: Fixtures.other, limit: Kit.defaultTrustLimit, memo: nil)
+        let fromExternal = try await sender.setTrustLine(signer: external, currency: "USD", issuer: Fixtures.other, limit: Kit.defaultTrustLimit, memo: nil)
+
+        let blobs = submitBlobs()
+        XCTAssertEqual(blobs.count, 2)
+        XCTAssertEqual(blobs[1], blobs[0])
+        XCTAssertEqual(fromExternal.hash, fromSigner.hash)
+        XCTAssertEqual(fromExternal.type, "TrustSet")
+    }
+
+    func testSignerReceivesTheSigningHashOfTheSubmittedTransaction() async throws {
+        accept()
+        let key = privateKey
+        let digests = Recorder()
+        let external = StubSigner(publicKey: signer.publicKey) { digest in
+            digests.append(digest)
+            return try Crypto.sign(data: digest, privateKey: key, compact: true)
+        }
+
+        _ = try await send(signer: external)
+
+        // SHA-512Half of the signing prefix and the transaction without its signature
+        let common = TransactionBuilder.Common(account: address, sequence: 5, feeDrops: 12, lastLedgerSequence: 1000 + TransactionSender.lastLedgerOffset, signingPubKeyHex: signer.publicKey.xrpHex, memo: "hi")
+        let tx = TransactionBuilder.payment(common: common, destination: Fixtures.other, amount: .xrp(drops: 1_000_000), destinationTag: 42)
+        let expected = Hashes.sha512Half(Data([0x53, 0x54, 0x58, 0x00]), try BinarySerializer.serialize(tx))
+
+        XCTAssertEqual(digests.values, [expected])
+        XCTAssertEqual(expected.count, 32)
+    }
+
+    func testSignatureOfAnotherKeyIsRefused() async throws {
+        accept()
+        let external = StubSigner(publicKey: signer.publicKey) { digest in
+            try Crypto.sign(data: digest, privateKey: Data(repeating: 0x07, count: 32), compact: true)
+        }
+
+        await assertThrows(Kit.SignError.invalidSignature) { _ = try await self.send(signer: external) }
+        try assertNothingLeftTheDevice()
+    }
+
+    func testSignatureOverOtherBytesIsRefused() async throws {
+        accept()
+        let key = privateKey
+        let external = StubSigner(publicKey: signer.publicKey) { _ in
+            try Crypto.sign(data: Hashes.sha512Half(Data("something else".utf8)), privateKey: key, compact: true)
+        }
+
+        await assertThrows(Kit.SignError.invalidSignature) { _ = try await self.send(signer: external) }
+        try assertNothingLeftTheDevice()
+    }
+
+    func testNonCanonicalSignatureIsRefused() async throws {
+        accept()
+        let key = privateKey
+        let external = StubSigner(publicKey: signer.publicKey) { digest in
+            try SignatureFixtures.highS(Crypto.sign(data: digest, privateKey: key, compact: true))
+        }
+
+        await assertThrows(Kit.SignError.invalidSignature) { _ = try await self.send(signer: external) }
+        try assertNothingLeftTheDevice()
+    }
+
+    func testSignatureOfWrongLengthIsRefused() async throws {
+        accept()
+        let key = privateKey
+        let der = StubSigner(publicKey: signer.publicKey) { digest in
+            try Crypto.sign(data: digest, privateKey: key)
+        }
+        let recoverable = StubSigner(publicKey: signer.publicKey) { digest in
+            try Crypto.ellipticSign(digest, privateKey: key)
+        }
+
+        await assertThrows(Kit.SignError.invalidSignatureLength) { _ = try await self.send(signer: der) }
+        await assertThrows(Kit.SignError.invalidSignatureLength) { _ = try await self.send(signer: recoverable) }
+        try assertNothingLeftTheDevice()
+    }
+
+    func testSignerErrorIsRethrownUnchanged() async throws {
+        accept()
+        struct DeviceError: Error, Equatable {
+            let code: Int
+        }
+
+        let failing = StubSigner(publicKey: signer.publicKey) { _ in throw DeviceError(code: 7) }
+        let cancelled = StubSigner(publicKey: signer.publicKey) { _ in throw CancellationError() }
+
+        await assertThrows(DeviceError(code: 7)) { _ = try await self.send(signer: failing) }
+
+        do {
+            _ = try await send(signer: cancelled)
+            XCTFail("expected a cancellation")
+        } catch {
+            XCTAssertTrue(error is CancellationError, "\(error)")
+        }
+
+        try assertNothingLeftTheDevice()
+    }
+
+    // a device prompt does not notice the cancellation: the signature still arrives, and is dropped
+    func testSendCancelledWhileTheSignerIsOpenSubmitsNothing() async throws {
+        accept()
+        let key = privateKey
+        let gate = Gate()
+        let asked = expectation(description: "signer asked")
+        let external = StubSigner(publicKey: signer.publicKey) { digest in
+            asked.fulfill()
+            await gate.wait()
+            return try Crypto.sign(data: digest, privateKey: key, compact: true)
+        }
+
+        let task = Task { try await self.send(signer: external) }
+        await fulfillment(of: [asked], timeout: 5)
+        task.cancel()
+        gate.open()
+
+        do {
+            _ = try await task.value
+            XCTFail("expected a cancellation")
+        } catch {
+            XCTAssertTrue(error is CancellationError, "\(error)")
+        }
+
+        try assertNothingLeftTheDevice()
+    }
+
+    func testSignerOfAnotherAddressIsNotAskedToSign() async throws {
+        accept()
+        let asked = Recorder()
+        let key = Data(repeating: 0x07, count: 32)
+        let other = StubSigner(publicKey: Crypto.publicKey(privateKey: key, compressed: true)) { digest in
+            asked.append(digest)
+            return try Crypto.sign(data: digest, privateKey: key, compact: true)
+        }
+        let malformed = StubSigner(publicKey: Data(signer.publicKey.dropLast())) { digest in
+            asked.append(digest)
+            return Data(count: 64)
+        }
+
+        await assertThrows(SendError.signerMismatch) { _ = try await self.send(signer: other) }
+        await assertThrows(SendError.signerMismatch) { _ = try await self.send(signer: malformed) }
+
+        XCTAssertTrue(asked.values.isEmpty)
+        XCTAssertTrue(transport.calls.isEmpty, "nothing is fetched for a signer that cannot sign for this account")
+        try assertNothingLeftTheDevice()
+    }
+
+    private func assertThrows<E: Error & Equatable>(_ expected: E, file: StaticString = #filePath, line: UInt = #line, _ body: () async throws -> Void) async {
+        do {
+            try await body()
+            XCTFail("expected \(expected)", file: file, line: line)
+        } catch {
+            XCTAssertEqual(error as? E, expected, "\(error)", file: file, line: line)
+        }
+    }
+}
+
+private final class Recorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [Data] = []
+
+    func append(_ value: Data) {
+        lock.lock()
+        storage.append(value)
+        lock.unlock()
+    }
+
+    var values: [Data] {
+        lock.lock()
+        defer { lock.unlock() }
+        return storage
+    }
 }
 
 enum HdWalletKitMnemonic {
     static func seed() -> Data? {
         Mnemonic.seed(mnemonic: "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about".split(separator: " ").map(String.init))
+    }
+}
+
+/// Holds a signer open until the test lets it go, deaf to cancellation like a device callback.
+private final class Gate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var isOpen = false
+    private var continuation: CheckedContinuation<Void, Never>?
+
+    func wait() async {
+        await withCheckedContinuation { continuation in
+            lock.lock()
+            if isOpen {
+                lock.unlock()
+                continuation.resume()
+            } else {
+                self.continuation = continuation
+                lock.unlock()
+            }
+        }
+    }
+
+    func open() {
+        lock.lock()
+        isOpen = true
+        let continuation = continuation
+        self.continuation = nil
+        lock.unlock()
+        continuation?.resume()
     }
 }

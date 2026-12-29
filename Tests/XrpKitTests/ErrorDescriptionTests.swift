@@ -14,6 +14,11 @@ final class ErrorDescriptionTests: XCTestCase {
         XCTAssertFalse(SendError.memoTooLong.localizedDescription.contains("memoTooLong"))
     }
 
+    func testSignErrorsAreReadable() {
+        XCTAssertFalse(Kit.SignError.invalidSignatureLength.localizedDescription.contains("SignError"))
+        XCTAssertFalse(Kit.SignError.invalidSignature.localizedDescription.contains("SignError"))
+    }
+
     func testRpcErrorCarriesCode() {
         XCTAssertEqual(RpcError(code: "actNotFound", message: "Account not found.").localizedDescription, "actNotFound: Account not found.")
         XCTAssertEqual(RpcError(code: "actNotFound", message: nil).localizedDescription, "actNotFound")

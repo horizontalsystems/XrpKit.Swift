@@ -1,7 +1,7 @@
 import Foundation
 
 /// A 20-byte XRPL AccountID and its classic `r...` address encoding.
-public struct AccountId: Hashable {
+public struct AccountId: Hashable, Sendable {
     private static let addressPrefix: UInt8 = 0x00
 
     public let bytes: Data
